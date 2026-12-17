@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CryptoKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -11,6 +12,8 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
     private var playerLayer: AVPlayerLayer?
     private var pendingVideo: URL?
     private var loadTask: Task<Void, Never>?
+    private var posterTask: Task<Void, Never>?
+    private var posterURL: URL?
     private var itemStatus: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var displayIsAsleep = false
@@ -35,6 +38,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(displaySlept), name: NSWorkspace.screensDidSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(displayWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(activeSpaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
 
         if let url = pendingVideo ?? UserDefaults.standard.url(forKey: videoKey) {
             if FileManager.default.isReadableFile(atPath: url.path) {
@@ -150,6 +154,8 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
     }
 
     private func startPlayback(_ asset: AVURLAsset, url: URL) {
+        posterTask?.cancel()
+        posterURL = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -170,6 +176,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
                 switch item.status {
                 case .readyToPlay:
                     UserDefaults.standard.set(url, forKey: self.videoKey)
+                    self.preparePoster(for: asset, url: url)
                 case .failed:
                     self.showError(for: url)
                 default:
@@ -189,6 +196,66 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         updateDesktopWindow()
+        syncDesktopImage()
+    }
+
+    private func preparePoster(for asset: AVURLAsset, url: URL) {
+        posterTask?.cancel()
+        posterTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let poster = try await self.cachedPoster(for: asset, url: url)
+                try Task.checkCancellation()
+                self.posterURL = poster
+                self.syncDesktopImage()
+            } catch {
+                if !Task.isCancelled {
+                    NSLog("WPP Drift: Không tạo được ảnh nền tĩnh: %@", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func cachedPoster(for asset: AVURLAsset, url: URL) async throws -> URL {
+        let folder = videoFolder.deletingLastPathComponent()
+            .appendingPathComponent("Posters", isDirectory: true)
+        let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let identity = "\(url.standardizedFileURL.path)\n\(values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0)\n\(values.fileSize ?? 0)"
+        let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let destination = folder.appendingPathComponent(digest).appendingPathExtension("jpg")
+        if FileManager.default.isReadableFile(atPath: destination.path) {
+            return destination
+        }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 2560, height: 2560)
+        let (image, _) = try await generator.image(at: .zero)
+        try Task.checkCancellation()
+        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.85]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: destination, options: .atomic)
+        return destination
+    }
+
+    @objc private func activeSpaceChanged() {
+        syncDesktopImage()
+    }
+
+    private func syncDesktopImage() {
+        guard let posterURL, let screen = NSScreen.screens.first else { return }
+        let workspace = NSWorkspace.shared
+        guard workspace.desktopImageURL(for: screen)?.standardizedFileURL != posterURL.standardizedFileURL else { return }
+        do {
+            try workspace.setDesktopImageURL(posterURL, for: screen, options: [
+                .imageScaling: NSImageScaling.scaleProportionallyUpOrDown.rawValue,
+                .allowClipping: true
+            ])
+        } catch {
+            NSLog("WPP Drift: Không cập nhật được ảnh nền tĩnh: %@", error.localizedDescription)
+        }
     }
 
     private func updateDesktopWindow() {
@@ -236,6 +303,7 @@ final class WallpaperApp: NSObject, NSApplicationDelegate {
     @objc private func displayWoke() {
         displayIsAsleep = false
         player?.play()
+        syncDesktopImage()
     }
 
     private func showError(for url: URL) {
